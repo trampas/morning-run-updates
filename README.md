@@ -11,6 +11,15 @@ This is a small, independent Sip Club helper for Android 9 and up. No browser ex
 
 If the app needs help, finish the step on Panera. You may need a previous order for the drink to appear. To teach the helper a supported new route, use **Change settings → Teach Mode & repairs**. For updates tap **More → Check for updates**. Install over the old app to keep your settings.
 
-The app runs Panera's website in an embedded browser. Your session, preferences and lessons stay in the app's local browser storage. Panera handles sign-in and purchases. The app contacts GitHub for release information and sends no order or login details to GitHub. Use **More → Clear account and settings** before giving someone else your phone.
+## Report a problem
+
+1. While the problem is visible, tap **More → Report a problem**. The helper stops. Check your bag before trying again.
+2. Describe what you expected and what happened. Review the displayed diagnostics. Keep personal details out of the report.
+3. For a screenshot, tap **Optional screenshot**. Drag across names, contact details, addresses, order details or other sensitive information to black them out. If in doubt, discard it. Save the PNG somewhere you can find it, such as Downloads.
+4. Tap **Open draft**. Sign in to GitHub if asked. Use the attachment button below the issue description to select the PNG. Review the report, then choose **Create issue**. The [issue tracker](https://github.com/trampas/morning-run-updates/issues) and attachments are public.
+
+Opening a draft sends its text to GitHub, where the draft URL may also appear in browser history. No screenshot is uploaded automatically. Delete any saved PNG when finished.
+
+The app runs Panera's website in an embedded browser. Your session, preferences and lessons stay in the app's local browser storage. Panera handles sign-in and purchases. The app contacts GitHub for release information and opens GitHub when you choose to report a problem. It does not include your Panera login or order details in the automatic diagnostics. Use **More → Clear account and settings** before giving someone else your phone.
 
 This project is unaffiliated with Panera Bread.
