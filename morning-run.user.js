@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Morning Run – Sip Club pickup
-// @version      0.5.0
+// @version      0.5.1
 // @updateURL    https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @downloadURL  https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @description  Prepare one regular drink from Recently Ordered for manual review.
@@ -123,6 +123,8 @@
     show(false);
   };
   function stop(message) {
+    // Preserve only the stage name for an Android report after a failed run.
+    if (window.__morningRunLoaded && run) host.dataset.morningLast = run.step;
     run = null;
     sessionStorage.removeItem(key);
     status.textContent = message;
@@ -228,7 +230,12 @@
   const menuPage = () => location.pathname.endsWith('/menu.html');
   const declineLabel = /^(?:no,? thanks|no,? thank you|skip offer|not now)$/i;
   const foodLabel = /^(?:build your meal|add a pastry|add a bagel|add a side|view breakfast deals|make it a meal)$/i;
-  const dialogs = () => [...document.querySelectorAll('dialog[open],[role=dialog],[aria-modal=true],[role=alertdialog]')].filter(visible);
+  // Sites keep closed drawers and banners mounted off-screen or collapsed; only count dialogs a person can see.
+  const onScreen = el => {
+    const r = el.getBoundingClientRect();
+    return r.width >= 8 && r.height >= 8 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight;
+  };
+  const dialogs = () => [...document.querySelectorAll('dialog[open],[role=dialog],[aria-modal=true],[role=alertdialog]')].filter(el => visible(el) && onScreen(el));
   function offer(dialog) {
     if (!menuPage() || !run || !['begin','setup','cafe','pickup','menu'].includes(run.step)
         || dialog.querySelector('form,input,textarea,select,[contenteditable]')
@@ -343,8 +350,10 @@
       }
       return;
     }
-    if (open.some(el => !/Find a cafe near you|Confirm pick-up method|My Rewards & Offers/i.test(text(el)))) {
-      status.textContent = 'Unknown dialog. Review it manually to continue.';
+    const unknown = open.find(el => !/Find a cafe near you|Confirm pick-up method|My Rewards & Offers/i.test(text(el)));
+    if (unknown) {
+      const words = text(unknown).replace(/\s+/g,' ').trim().slice(0,40);
+      status.textContent = 'Unknown dialog' + (words ? ' (\u201c' + words + '\u2026\u201d)' : '') + '. Review it manually to continue.';
       return;
     }
     // Some versions use a plain container for the original promotion.
