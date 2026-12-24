@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Morning Run – Sip Club pickup
-// @version      0.5.1
+// @version      0.5.2
 // @updateURL    https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @downloadURL  https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @description  Prepare one regular drink from Recently Ordered for manual review.
@@ -150,8 +150,26 @@
   if (run) phase(run.step,run.message);
   else show(!saved);
 
-  const visible = el => el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})
-    && el.getClientRects().length && !el.closest('[inert],[aria-hidden="true"]');
+  // The one test for "a person can see this", used for every control and dialog. Sites keep
+  // closed drawers, banners and modals mounted but parked off-screen or collapsed, and CSS
+  // visibility alone still reports those. Content below the fold counts, since it scrolls into view.
+  const visible = el => {
+    if (!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})
+        || el.closest('[inert],[aria-hidden="true"]')) return false;
+    const r = el.getBoundingClientRect();
+    const height = document.documentElement.scrollHeight;
+    if (!(r.width >= 2 && r.height >= 2 && r.right > 0 && r.left < innerWidth
+      && r.bottom > -scrollY && r.top < height - scrollY)) return false;
+    // A collapsed or clipping parent hides content whose own box looks fine. Scrollable
+    // parents are skipped because scrolling can reveal what they clip.
+    for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+      if (!/hidden|clip/.test(getComputedStyle(p).overflow)) continue;
+      const c = p.getBoundingClientRect();
+      if (Math.min(r.right,c.right) - Math.max(r.left,c.left) < 2 ||
+          Math.min(r.bottom,c.bottom) - Math.max(r.top,c.top) < 2) return false;
+    }
+    return true;
+  };
   const controls = 'button,a,[role="button"],[role="radio"],label';
   const only = list => list.length === 1 ? list[0] : null;
   // Only save alternate wording for actions whose context the normal flow verifies.
@@ -230,12 +248,7 @@
   const menuPage = () => location.pathname.endsWith('/menu.html');
   const declineLabel = /^(?:no,? thanks|no,? thank you|skip offer|not now)$/i;
   const foodLabel = /^(?:build your meal|add a pastry|add a bagel|add a side|view breakfast deals|make it a meal)$/i;
-  // Sites keep closed drawers and banners mounted off-screen or collapsed; only count dialogs a person can see.
-  const onScreen = el => {
-    const r = el.getBoundingClientRect();
-    return r.width >= 8 && r.height >= 8 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight;
-  };
-  const dialogs = () => [...document.querySelectorAll('dialog[open],[role=dialog],[aria-modal=true],[role=alertdialog]')].filter(el => visible(el) && onScreen(el));
+  const dialogs = () => [...document.querySelectorAll('dialog[open],[role=dialog],[aria-modal=true],[role=alertdialog]')].filter(visible);
   function offer(dialog) {
     if (!menuPage() || !run || !['begin','setup','cafe','pickup','menu'].includes(run.step)
         || dialog.querySelector('form,input,textarea,select,[contenteditable]')
