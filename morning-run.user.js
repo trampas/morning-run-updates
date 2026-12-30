@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Morning Run – Sip Club pickup
-// @version      0.6.2
+// @version      0.6.3
 // @updateURL    https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @downloadURL  https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @description  Prepare one regular drink from Recently Ordered for manual review.
@@ -14,6 +14,19 @@
 (() => {
   'use strict';
   if (!/\/(home|menu|checkout)\.html$/.test(location.pathname)) return;
+  // Put the saved phone number in Panera's empty sign-in box. The person still taps Continue.
+  function fillPhone() {
+    const box = document.querySelector('silo-input#username[data-vv-scope="iw-otp-username-form"]');
+    const input = box?.shadowRoot?.querySelector('input');
+    if (!input || input.value || input.dataset.filled || !box.checkVisibility()) return;
+    let phone;
+    try { phone = JSON.parse(localStorage.getItem('morningRun.v2'))?.phone; } catch { return; }
+    if (!/^\d{10}$/.test(phone || '')) return;
+    input.dataset.filled = '1';
+    input.value = phone;
+    input.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+    input.dispatchEvent(new Event('change',{bubbles:true,composed:true}));
+  }
   // Panera's Sign In first asks the browser for a saved password. Where that request fails, the
   // error also skips Panera's redirect to its phone form and leaves the old password form. Contain
   // the failure so the redirect still runs. Never reads what the request returns or what is typed.
@@ -25,6 +38,7 @@
         for (const el of document.querySelectorAll('*'))
           if ((store = el.__vue__?.$root?.$store)) break;
       }
+      fillPhone();
       const hook = store?.state.uiState?.beforeOverlayOpen?.['sign-in'];
       if (typeof hook !== 'function' || hook === guarded) return;
       guarded = async overlay => { try { return await hook(overlay); } catch { return true; } };
@@ -34,7 +48,7 @@
   const key = 'morningRun.v2';
   const drinks = ['Cafe Blend Light Roast Coffee', 'Cafe Blend Dark Roast Coffee',
     'Hazelnut Coffee', 'Decaf Coffee', 'Iced Cafe Blend Dark Roast Coffee', 'Iced Unsweet Tea'];
-  const defaults = {id:'606027', cafe:'Cary - Kildaire Farms Road off Tryon Road', drink:drinks[0]};
+  const defaults = {id:'606027', cafe:'Cary - Kildare Farms Road off Tryon Road', drink:drinks[0]};
   const read = (storage, name = key) => {
     try { return JSON.parse(storage.getItem(name)); } catch { return null; }
   };
@@ -48,6 +62,8 @@
   if (!launcher && !run) return;
   const saved = read(localStorage);
   let prefs = saved || defaults;
+  // Earlier versions shipped this café with a spelling that Panera does not use.
+  if (prefs.id === defaults.id && /Kildaire/.test(prefs.cafe)) prefs.cafe = defaults.cafe;
   const norm = s => s.replace(/[·–—]/g,'-').replace(/\s+/g,' ').trim();
   // Canonicalize formatting only. Never round prices or fuzzy-match a café or drink.
   const canonical = s => norm(s).normalize('NFD').replace(/[\u0300-\u036f]/g,'')
@@ -86,6 +102,8 @@
     #working .cup{margin:0 auto 26px;animation:pulse 1.6s ease-in-out infinite}
     @keyframes pulse{50%{opacity:.55}}
     @media (prefers-reduced-motion:reduce){#working .cup{animation:none}}
+    #find{margin-bottom:8px}
+    #cafes button{background:white;color:inherit;border:1px solid #9cab9f;text-align:left;margin-bottom:8px;font-weight:600}
     #stop{background:#ffbd73;color:#143f35;width:auto;pointer-events:auto}
     </style>
     <section id="screen" hidden><article>
@@ -102,13 +120,19 @@
     <p>Review and confirm on Panera. Check for a $0.00 total.</p>
     <button class="link" id="edit">Change settings</button></div>
     <form><h1>Set up your usual</h1>
-    <p>Sign in with your phone number on Panera. Come back to this shortcut to finish setup.</p>
-    <a href="https://www.panerabread.com/en-us/home.html" style="color:inherit">Open Panera to sign in ↗</a>
-    <p>Use the café number and name shown in your pickup details. No GPS needed.</p>
-    <label>Café number<input required pattern="[0-9]{4,8}" inputmode="numeric"></label>
-    <label>Pickup name<input required minlength="5" maxlength="120"></label>
+    <label>Find your café by ZIP code or café number
+      <input id="where" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="27518"></label>
+    <button type="button" id="find">Find café</button>
+    <div id="cafes"></div><p id="found" role="status"></p>
+    <label>Café number<input id="number" required pattern="[0-9]{4,8}" inputmode="numeric"></label>
+    <label>Pickup name<input id="name" required minlength="5" maxlength="120"></label>
+    <label>Your Panera phone number (optional)
+      <input id="phone" type="tel" inputmode="tel" autocomplete="tel-national" placeholder="919-555-0123"></label>
+    <p>Saved only on this device, to fill in Panera's sign-in for you.</p>
     <label>Regular drink<select required></select></label>
+    <p id="problem" role="alert" style="color:#9a2c12;font-weight:600"></p>
     <button>Save my usual</button>
+    <button type="button" class="link" id="back">Cancel</button>
     <details style="margin-top:18px"><summary>Teach Mode &amp; repairs</summary>
     <p id="lesson"></p>
     <p>Start with an empty bag. Order your saved drink manually up to the $0 review page. Supported steps are saved there automatically. Stop cancels the lesson.</p>
@@ -123,10 +147,68 @@
     <section id="progress" hidden><output role="status"></output><button id="stop">Stop</button></section>`;
   document.body.append(host);
   const $ = selector => ui.querySelector(selector);
-  const [id,cafe] = ui.querySelectorAll('input');
+  const id = $('#number'), cafe = $('#name'), phone = $('#phone');
   const drink = $('select');
   const status = $('output');
   for (const name of drinks) drink.add(new Option(name,name));
+  // Look cafés up with the page's own functions, so a mistyped number is caught before saving.
+  // Returns null for no such café and undefined when Panera cannot be asked.
+  let checked = prefs.id;
+  const slow = p => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('timeout')),9000))]);
+  const tidy = c => {
+    const number = String(c?.cafeId ?? c?.id ?? ''), name = norm(String(c?.cafeName || c?.name || ''));
+    return /^\d{4,8}$/.test(number) && name ? {id:number,cafe:name} : null;
+  };
+  async function lookup(value, zip = false) {
+    if (!store) return undefined;
+    try {
+      if (zip) {
+        const flow = store.state.subscriptionsV2.subscriptionFlow;
+        flow.subscriptionCafe = {};
+        await slow(store.dispatch('subscriptionsV2/searchCafeByZip',value));
+        return tidy(store.state.subscriptionsV2.subscriptionFlow.subscriptionCafe);
+      }
+      await slow(store.dispatch('subscriptions/gifting/cafeSearch/load',{cafeId:value}));
+      const list = store.getters['subscriptions/gifting/cafeSearch/sync']?.data?.cafeList;
+      return Array.isArray(list) ? tidy(list.find(c => String(c.cafeId) === value)) : undefined;
+    } catch { return undefined; }
+  }
+  function offerCafe(c) {
+    if ([...$('#cafes').children].some(b => b.dataset.id === c.id)) return;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.id = c.id;
+    b.textContent = c.cafe+' · #'+c.id;
+    b.onclick = () => {
+      id.value = checked = c.id;
+      cafe.value = c.cafe;
+      $('#problem').textContent = '';
+      $('#found').textContent = 'Selected '+c.cafe+'. Save below to keep it.';
+    };
+    $('#cafes').append(b);
+  }
+  async function recents() {
+    try {
+      if (!store?.getters['user/loggedIn']) return;
+      await slow(store.dispatch('user/fetchRecentCafes'));
+      const list = store.state.user.recentCafes;
+      for (const c of (Array.isArray(list) ? list : []).slice(0,5).map(tidy)) if (c) offerCafe(c);
+      if ($('#cafes').children.length) $('#found').textContent = 'Your recent cafés. Tap one to use it.';
+    } catch {}
+  }
+  $('#find').onclick = async () => {
+    const value = $('#where').value.replace(/\D/g,'');
+    if (value.length < 4) { $('#found').textContent = 'Enter a 5-digit ZIP code or a café number.'; return; }
+    $('#found').textContent = 'Looking…';
+    $('#find').disabled = true;
+    const c = await lookup(value,value.length === 5);
+    $('#find').disabled = false;
+    if (c) offerCafe(c);
+    $('#found').textContent = c ? (value.length === 5 ? 'Nearest café: ' : 'Found: ')+c.cafe+'. Tap it to use it.'
+      : c === null ? 'No café found for '+value+'. Check the number.' : 'Could not reach Panera. Try again in a moment.';
+  };
+  $('#where').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('#find').click(); } };
+  $('#back').onclick = () => show(false);
   function show(edit) {
     $('#screen').hidden = false;
     $('#daily').hidden = edit;
@@ -134,18 +216,43 @@
     id.value = prefs.id;
     cafe.value = prefs.cafe;
     drink.value = prefs.drink;
+    phone.value = (prefs.phone || '').replace(/^(\d{3})(\d{3})(\d{4})$/,'$1-$2-$3');
+    $('#where').value = '';
+    $('#found').textContent = $('#problem').textContent = '';
+    $('#cafes').replaceChildren();
+    $('#back').hidden = !read(localStorage);
+    checked = prefs.id;
+    if (edit) recents();
     $('h1').textContent = prefs.drink;
     $('#location').textContent = prefs.cafe+' · #'+prefs.id;
     $('#order').textContent = prefs.drink.includes('Coffee') ? 'Place coffee order' : 'Place drink order';
   }
   $('#edit').onclick = () => show(true);
-  $('form').onsubmit = e => {
-    e.preventDefault();
-    if (norm(cafe.value).length < 5) return cafe.focus();
-    prefs = {id:id.value, cafe:norm(cafe.value), drink:drink.value};
+  function save() {
+    prefs = {id:id.value, cafe:norm(cafe.value), drink:drink.value, phone:phone.value.replace(/\D/g,'').replace(/^1(?=\d{10}$)/,'')};
+    if (!prefs.phone) delete prefs.phone;
     localStorage.setItem(key,JSON.stringify(prefs));
     updateLessonStatus();
     show(false);
+  }
+  $('form').onsubmit = e => {
+    e.preventDefault();
+    $('#problem').textContent = '';
+    if (norm(cafe.value).length < 5) return cafe.focus();
+    const digits = phone.value.replace(/\D/g,'').replace(/^1(?=\d{10}$)/,'');
+    if (digits && digits.length !== 10) {
+      $('#problem').textContent = 'That phone number has '+digits.length+' digits. It needs 10.';
+      return phone.focus();
+    }
+    if (id.value === checked || !store) return save();
+    $('#problem').textContent = 'Checking the café number…';
+    const typed = id.value;
+    lookup(typed).then(c => {
+      if (id.value !== typed) return;
+      if (c === null) { $('#problem').textContent = 'Panera has no café #'+typed+'. Check the number.'; return id.focus(); }
+      if (c) cafe.value = c.cafe;
+      save();
+    });
   };
   $('#working article').prepend($('.cup').cloneNode(true));
   // Hide the site only while the fast path runs by itself. Show it whenever the person has to act.
@@ -184,11 +291,11 @@
   };
   $('#order').onclick = () => {
     if (run || !drinks.includes(prefs.drink) || !/^\d{4,8}$/.test(prefs.id)) return;
-    run = {...prefs, until:Date.now()+120000, quick:true};
+    run = {id:prefs.id, cafe:prefs.cafe, drink:prefs.drink, until:Date.now()+120000, quick:true};
     phase('begin','Connecting to Panera…');
   };
   if (run) phase(run.step,run.message);
-  else show(!saved);
+  else show(!saved || new URLSearchParams(location.search).has('edit'));
 
   // The one test for "a person can see this", used for every control and dialog. Sites keep
   // closed drawers, banners and modals mounted but parked off-screen or collapsed, and CSS
@@ -251,7 +358,7 @@
       $('#lesson').textContent = 'Save your usual first, then reopen settings.';
       return;
     }
-    run = {...prefs, until:Date.now()+600000, teaching:true, steps:[]};
+    run = {id:prefs.id, cafe:prefs.cafe, drink:prefs.drink, until:Date.now()+600000, teaching:true, steps:[]};
     phase('begin','Teach Mode · Make your usual pickup manually through the $0.00 review screen.');
   };
   function finishLesson() {
