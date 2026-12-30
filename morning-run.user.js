@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Morning Run – Sip Club pickup
-// @version      0.6.0
+// @version      0.6.1
 // @updateURL    https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @downloadURL  https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @description  Prepare one regular drink from Recently Ordered for manual review.
@@ -265,7 +265,15 @@
   const menuPage = () => location.pathname.endsWith('/menu.html');
   const declineLabel = /^(?:no,? thanks|no,? thank you|skip offer|not now)$/i;
   const foodLabel = /^(?:build your meal|add a pastry|add a bagel|add a side|view breakfast deals|make it a meal)$/i;
-  const dialogs = () => [...document.querySelectorAll('dialog[open],[role=dialog],[aria-modal=true],[role=alertdialog]')].filter(visible);
+  // App-install and cookie bars are marked as dialogs but sit along one edge and block nothing.
+  function bar(el) {
+    if (el.matches('#smart-banner,.cc-window')) return true;
+    if (el.matches('dialog,[aria-modal=true],[role=alertdialog]') || getComputedStyle(el).position !== 'fixed') return false;
+    const r = el.getBoundingClientRect();
+    return r.height < innerHeight/4 && (r.top <= 1 || r.bottom >= innerHeight-1);
+  }
+  const dialogs = () => [...document.querySelectorAll('dialog[open],[role=dialog],[aria-modal=true],[role=alertdialog]')]
+    .filter(el => visible(el) && !bar(el));
   function offer(dialog) {
     if (!menuPage() || !run || !['begin','setup','cafe','pickup','menu'].includes(run.step)
         || dialog.querySelector('form,input,textarea,select,[contenteditable]')
@@ -327,62 +335,101 @@
     phase(step,message);
     el.click();
   }
-  // Fast path: use the page's own reorder feature on a matching past order, as Panera's Reorder
-  // button does, then open checkout. Never submits. The person taps Place Order themselves.
+  // Fast path: start a bag with the page's own order functions, add the one drink from its menu,
+  // then open checkout. Never submits. The person taps Place Order themselves.
   let fast = 'idle', waits = 0;
+  const get = name => store.getters[name];
+  const pause = ms => new Promise(done => setTimeout(done,ms));
   const within = (promise, ms) => Promise.race([promise,
-    new Promise((_, fail) => setTimeout(() => fail(new Error('timeout')),ms))]);
-  const plain = s => canonical(String(s || '').replace(/[®™]/g,'')).toLowerCase();
-  function usual(item) {
-    return item && Number(item.quantity || 1) === 1 && (!item.portion || /^reg(?:ular)?$/i.test(item.portion)) &&
-      [plain(run.drink),plain(run.drink+' regular')].includes(plain(item.name || item.productName));
+    pause(ms).then(() => { throw new Error('timeout'); })]);
+  // The menu lists some coffees both with and without the word Coffee. Nothing else is fuzzy.
+  const plain = s => canonical(String(s || '').replace(/[®™]/g,'')).toLowerCase().replace(/ coffee$/,'');
+  const usual = item => item && Number(item.quantity) === 1 && !item.childItems?.length &&
+    item.portion === 'Regular' && plain(item.name) === plain(run.drink);
+  // Match the café by number. Its displayed name can be spelled differently from the saved one.
+  const readyBag = () => get('cart/items')?.length === 1 && usual(get('cart/items')[0]) &&
+    String(get('cart/cafe')?.id) === run.id && get('cart/cartSummary')?.priority === 'ASAP' &&
+    get('cart/cartSummary')?.destination === 'RPU';
+  function menuItem() {
+    for (const p of Object.values(get('menu/placards') || {})) {
+      if (p?.productType !== 'BEVERAGE' || plain(p.name) !== plain(run.drink)) continue;
+      const size = (p.actionPalette || []).flatMap(a => a.options || []).find(o => o.name === 'Regular');
+      if (size) return {itemId:size.itemId, name:p.name, quantity:1, type:'PRODUCT', portion:'Regular',
+        price:size.price, amount:size.price, calories:size.calories || 0, renderSource:{parentPlacardId:+p.plcId},
+        msgKitchen:'', msgPackagedFor:'', msgPreparedFor:''};
+    }
   }
-  async function reorder() {
-    const mine = run, get = name => store.getters[name];
+  function checkout() {
+    const mine = run;
+    phase('review','Opening checkout…');
+    // Give the page a moment to save its bag before leaving.
+    setTimeout(() => { if (run === mine) location.assign('/en-us/app/checkout.html'); },700);
+  }
+  async function build() {
+    const mine = run;
     fast = 'busy';
     try {
-      if (get('cart/itemCount') > 0) return stop('Your bag already has items. Empty it, then try again.');
-      status.textContent = 'Finding your last matching order…';
-      await within(store.dispatch('user/reorders/load',9),12000);
-      if (run !== mine) return;
-      const past = get('user/reorders/sync');
-      const order = (Array.isArray(past) ? past : []).find(o => o?.orderId && o.items?.length === 1 &&
-        usual(o.items[0]) && String(o.cafes?.[0]?.id) === run.id && o.summary?.destination === 'RPU');
-      if (!order) {
-        run.note = 'No past order with only this drink at café #'+run.id+' ('+(past?.length || 0)+' checked).';
-        fast = 'no';
-        return;
+      if (get('cart/items')?.length) {
+        if (readyBag()) return checkout();
+        return stop('Your bag already has something else in it. Empty it, then try again.');
       }
+      // Save the step first so a reload can never add twice.
+      phase('fast','Starting your order at café #'+run.id+'…');
       if (get('cart/hasCart')) await store.dispatch('cart/reset');
-      // Save the step first so a reload can never reorder twice.
-      phase('fast','Adding your usual…');
-      await within(store.dispatch('cart/initReorder',order),25000);
+      // Panera rejects a new bag that carries blank contact details, so leave incomplete ones out
+      // of that one request, as the page's own order setup does. Checkout fills in the real ones.
+      const who = get('cart/customer');
+      const omitted = Object.create({toJSON:() => undefined});
+      const blank = !who?.firstName || !who.lastName || !who.email || !who.phone;
+      if (blank) store.state.cart.customer = omitted;
+      try {
+        await within(store.dispatch('cart/skipOrderSetupByRecentOrder',
+          {cafes:[{id:+run.id}],summary:{destination:'RPU'}}),25000);
+      } finally { if (blank) store.state.cart.customer = who; }
       if (run !== mine) return;
-      const items = get('cart/items') || [];
-      if (!items.length) return stop('Panera could not reorder this. The café may be closed or the drink unavailable.');
-      if (items.length !== 1 || !usual(items[0]) || String(get('cart/cafe')?.id) !== run.id)
-        return stop('The bag does not match your usual. Check it on Panera.');
-      const priority = get('cart/cartSummary')?.priority;
-      if (priority && priority !== 'ASAP') return stop('Pickup is not ASAP. Check your bag on Panera.');
+      if (!get('cart/hasCart')) return stop('Panera could not start an ASAP order at café #'+run.id+'. It may be closed.');
+      let item;
+      for (let i = 0; i < 20 && !(item = menuItem()); i++) await pause(500);
+      if (run !== mine) return;
+      if (!item) return stop(run.drink+' is not on the menu at this café right now.');
+      phase('fast','Adding your '+run.drink+'…');
+      await within(store.dispatch('cart/addItems',[item]),25000);
+      if (run !== mine) return;
+      if (!get('cart/items')?.length) return stop('Panera would not add the '+run.drink+'. It may be unavailable right now.');
+      if (!readyBag()) return stop('The bag does not match your usual. Check it on Panera.');
       await store.dispatch('orderStage/setInProgress');
-      phase('review','Opening checkout…');
-      // Give the page a moment to save its bag before leaving.
-      setTimeout(() => { if (run === mine) location.assign('/en-us/app/checkout.html'); },700);
-    } catch {
-      if (run !== mine) return;
-      if (run.step === 'fast') stop('Reorder did not finish. Check your bag before trying again.');
-      else { run.note = 'Could not load past orders.'; fast = 'no'; }
+      checkout();
+    } catch (error) {
+      if (run === mine) stop('Panera did not finish the order ('+String(error?.message || error).slice(0,60)+'). Check your bag.');
     }
   }
   function tick() {
     if (!run || document.hidden || fast === 'busy') return;
-    if (run.step === 'fast') return stop('Reorder was interrupted. Check your bag before trying again.');
+    if (run.step === 'fast') return stop('The order was interrupted. Check your bag before trying again.');
     if (!run.teaching && fast === 'idle' && ['begin','setup'].includes(run.step) &&
         location.pathname.endsWith('/home.html')) {
-      if (store?.getters['user/loggedIn']) { reorder(); return; }
+      if (store?.getters['user/loggedIn']) { build(); return; }
       if (!store && ++waits <= 3) return;
     }
-    if (Date.now() >= run.until) return stop('Timed out at '+run.step+'. '+(run.note ? run.note+' ' : '')+status.textContent);
+    // Checkout after the fast path: trust the page's own bag and total, not its wording.
+    if (!run.teaching && run.step === 'review' && location.pathname.endsWith('/checkout.html')) {
+      if (!store && ++waits <= 3) return;
+      if (store && get('cart/items')?.length) {
+        const place = only([...document.querySelectorAll(controls)].filter(b => visible(b) && /^Place Order\b/i.test(label(b))));
+        if (!place) {
+          if (Date.now() >= run.until) stop('Checkout did not finish loading.');
+          return;
+        }
+        const price = label(place).match(/\$\s*([\d,.]+)/)?.[1];
+        if (!readyBag()) stop('The bag does not match your usual. Check it before ordering.');
+        else if (price !== '0.00' || Number(get('cart/totalPrice')) !== 0)
+          stop('Your drink is in the bag, but the total is $'+(price || '?')+', not $0.00. Check Sip Club before ordering.');
+        else stop('Ready · $0.00. Check it, then tap Place Order.');
+        place.scrollIntoView({block:'center'});
+        return;
+      }
+    }
+    if (Date.now() >= run.until) return stop('Timed out at '+run.step+'. '+status.textContent);
     if (run.teaching && location.pathname.endsWith('/checkout.html') && run.step !== 'review')
       return stop('Could not verify the full lesson. Nothing saved.');
     if (run.teaching && run.step !== 'review' && !teachingTarget) return;
