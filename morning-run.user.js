@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Morning Run – Sip Club pickup
-// @version      0.5.3
+// @version      0.6.0
 // @updateURL    https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @downloadURL  https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @description  Prepare one regular drink from Recently Ordered for manual review.
@@ -327,9 +327,62 @@
     phase(step,message);
     el.click();
   }
+  // Fast path: use the page's own reorder feature on a matching past order, as Panera's Reorder
+  // button does, then open checkout. Never submits. The person taps Place Order themselves.
+  let fast = 'idle', waits = 0;
+  const within = (promise, ms) => Promise.race([promise,
+    new Promise((_, fail) => setTimeout(() => fail(new Error('timeout')),ms))]);
+  const plain = s => canonical(String(s || '').replace(/[®™]/g,'')).toLowerCase();
+  function usual(item) {
+    return item && Number(item.quantity || 1) === 1 && (!item.portion || /^reg(?:ular)?$/i.test(item.portion)) &&
+      [plain(run.drink),plain(run.drink+' regular')].includes(plain(item.name || item.productName));
+  }
+  async function reorder() {
+    const mine = run, get = name => store.getters[name];
+    fast = 'busy';
+    try {
+      if (get('cart/itemCount') > 0) return stop('Your bag already has items. Empty it, then try again.');
+      status.textContent = 'Finding your last matching order…';
+      await within(store.dispatch('user/reorders/load',9),12000);
+      if (run !== mine) return;
+      const past = get('user/reorders/sync');
+      const order = (Array.isArray(past) ? past : []).find(o => o?.orderId && o.items?.length === 1 &&
+        usual(o.items[0]) && String(o.cafes?.[0]?.id) === run.id && o.summary?.destination === 'RPU');
+      if (!order) {
+        run.note = 'No past order with only this drink at café #'+run.id+' ('+(past?.length || 0)+' checked).';
+        fast = 'no';
+        return;
+      }
+      if (get('cart/hasCart')) await store.dispatch('cart/reset');
+      // Save the step first so a reload can never reorder twice.
+      phase('fast','Adding your usual…');
+      await within(store.dispatch('cart/initReorder',order),25000);
+      if (run !== mine) return;
+      const items = get('cart/items') || [];
+      if (!items.length) return stop('Panera could not reorder this. The café may be closed or the drink unavailable.');
+      if (items.length !== 1 || !usual(items[0]) || String(get('cart/cafe')?.id) !== run.id)
+        return stop('The bag does not match your usual. Check it on Panera.');
+      const priority = get('cart/cartSummary')?.priority;
+      if (priority && priority !== 'ASAP') return stop('Pickup is not ASAP. Check your bag on Panera.');
+      await store.dispatch('orderStage/setInProgress');
+      phase('review','Opening checkout…');
+      // Give the page a moment to save its bag before leaving.
+      setTimeout(() => { if (run === mine) location.assign('/en-us/app/checkout.html'); },700);
+    } catch {
+      if (run !== mine) return;
+      if (run.step === 'fast') stop('Reorder did not finish. Check your bag before trying again.');
+      else { run.note = 'Could not load past orders.'; fast = 'no'; }
+    }
+  }
   function tick() {
-    if (!run || document.hidden) return;
-    if (Date.now() >= run.until) return stop('Timed out at '+run.step+'. '+status.textContent);
+    if (!run || document.hidden || fast === 'busy') return;
+    if (run.step === 'fast') return stop('Reorder was interrupted. Check your bag before trying again.');
+    if (!run.teaching && fast === 'idle' && ['begin','setup'].includes(run.step) &&
+        location.pathname.endsWith('/home.html')) {
+      if (store?.getters['user/loggedIn']) { reorder(); return; }
+      if (!store && ++waits <= 3) return;
+    }
+    if (Date.now() >= run.until) return stop('Timed out at '+run.step+'. '+(run.note ? run.note+' ' : '')+status.textContent);
     if (run.teaching && location.pathname.endsWith('/checkout.html') && run.step !== 'review')
       return stop('Could not verify the full lesson. Nothing saved.');
     if (run.teaching && run.step !== 'review' && !teachingTarget) return;
