@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Morning Run – Sip Club pickup
-// @version      0.5.2
+// @version      0.5.3
 // @updateURL    https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @downloadURL  https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @description  Prepare one regular drink from Recently Ordered for manual review.
@@ -14,6 +14,23 @@
 (() => {
   'use strict';
   if (!/\/(home|menu|checkout)\.html$/.test(location.pathname)) return;
+  // Panera's Sign In first asks the browser for a saved password. Where that request fails, the
+  // error also skips Panera's redirect to its phone form and leaves the old password form. Contain
+  // the failure so the redirect still runs. Never reads what the request returns or what is typed.
+  let store = null, guarded = null, tries = 0;
+  const repair = setInterval(() => {
+    try {
+      if (!store) {
+        if (++tries > 120) return clearInterval(repair);
+        for (const el of document.querySelectorAll('*'))
+          if ((store = el.__vue__?.$root?.$store)) break;
+      }
+      const hook = store?.state.uiState?.beforeOverlayOpen?.['sign-in'];
+      if (typeof hook !== 'function' || hook === guarded) return;
+      guarded = async overlay => { try { return await hook(overlay); } catch { return true; } };
+      store.dispatch('uiState/setBeforeOverlayOpen',{overlayId:'sign-in',resolve:guarded});
+    } catch { clearInterval(repair); }
+  },500);
   const key = 'morningRun.v2';
   const drinks = ['Cafe Blend Light Roast Coffee', 'Cafe Blend Dark Roast Coffee',
     'Hazelnut Coffee', 'Decaf Coffee', 'Iced Cafe Blend Dark Roast Coffee', 'Iced Unsweet Tea'];
