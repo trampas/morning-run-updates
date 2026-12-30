@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Morning Run – Sip Club pickup
-// @version      0.6.1
+// @version      0.6.2
 // @updateURL    https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @downloadURL  https://raw.githubusercontent.com/trampas/morning-run-updates/main/morning-run.user.js
 // @description  Prepare one regular drink from Recently Ordered for manual review.
@@ -82,6 +82,10 @@
     #progress{display:flex;align-items:center;justify-content:space-between;gap:10px;
       margin:6px auto;padding:8px 12px;background:#143f35;color:white;max-width:430px;
       border-radius:12px;font-size:14px;pointer-events:none}
+    #working{background:#faf7ef;height:100dvh;display:flex;padding:24px 20px;text-align:center}
+    #working .cup{margin:0 auto 26px;animation:pulse 1.6s ease-in-out infinite}
+    @keyframes pulse{50%{opacity:.55}}
+    @media (prefers-reduced-motion:reduce){#working .cup{animation:none}}
     #stop{background:#ffbd73;color:#143f35;width:auto;pointer-events:auto}
     </style>
     <section id="screen" hidden><article>
@@ -112,6 +116,10 @@
     <button type="button" class="link" id="reset">Forget lesson</button>
     <button class="link" type="button" id="forget">Forget learned food offers</button></details></form>
     </article></section>
+    <section id="working" hidden><article>
+    <h1>Getting your coffee</h1><p id="doing" role="status"></p>
+    <p>You will confirm the order at the end.</p>
+    <button class="link" id="cancel">Cancel</button></article></section>
     <section id="progress" hidden><output role="status"></output><button id="stop">Stop</button></section>`;
   document.body.append(host);
   const $ = selector => ui.querySelector(selector);
@@ -139,7 +147,20 @@
     updateLessonStatus();
     show(false);
   };
+  $('#working article').prepend($('.cup').cloneNode(true));
+  // Hide the site only while the fast path runs by itself. Show it whenever the person has to act.
+  function cover(on) {
+    $('#working').hidden = !on;
+    $('#progress').hidden = on;
+  }
+  function uncover() {
+    if (!run?.quick) return;
+    run.quick = false;
+    sessionStorage.setItem(key, JSON.stringify(run));
+    cover(false);
+  }
   function stop(message) {
+    cover(false);
     // Preserve only the stage name for an Android report after a failed run.
     if (window.__morningRunLoaded && run) host.dataset.morningLast = run.step;
     run = null;
@@ -152,17 +173,19 @@
     run.message = message;
     sessionStorage.setItem(key, JSON.stringify(run));
     $('#screen').hidden = true;
-    $('#progress').hidden = false;
+    cover(!!run.quick);
     status.textContent = message;
+    $('#doing').textContent = message;
   }
+  $('#cancel').onclick = () => { if (run) stop('Stopped. Check your bag before restarting.'); };
   $('#stop').onclick = () => {
     if (run) stop('Stopped. Check your bag before restarting.');
     else host.remove();
   };
   $('#order').onclick = () => {
     if (run || !drinks.includes(prefs.drink) || !/^\d{4,8}$/.test(prefs.id)) return;
-    run = {...prefs, until:Date.now()+120000};
-    phase('begin','Sign in on Panera if prompted. Waiting for pickup or menu…');
+    run = {...prefs, until:Date.now()+120000, quick:true};
+    phase('begin','Connecting to Panera…');
   };
   if (run) phase(run.step,run.message);
   else show(!saved);
@@ -368,6 +391,7 @@
   async function build() {
     const mine = run;
     fast = 'busy';
+    run.quick = true;
     try {
       if (get('cart/items')?.length) {
         if (readyBag()) return checkout();
@@ -414,10 +438,13 @@
     // Checkout after the fast path: trust the page's own bag and total, not its wording.
     if (!run.teaching && run.step === 'review' && location.pathname.endsWith('/checkout.html')) {
       if (!store && ++waits <= 3) return;
+      if (store && !get('cart/items')?.length && run.quick && ++waits <= 24) return;
       if (store && get('cart/items')?.length) {
         const place = only([...document.querySelectorAll(controls)].filter(b => visible(b) && /^Place Order\b/i.test(label(b))));
         if (!place) {
           if (Date.now() >= run.until) stop('Checkout did not finish loading.');
+          // Panera is asking for something, or is slow. Let the person see the page.
+          else if (dialogs().length || ++waits > 24) uncover();
           return;
         }
         const price = label(place).match(/\$\s*([\d,.]+)/)?.[1];
@@ -429,6 +456,8 @@
         return;
       }
     }
+    // Everything below needs the page itself: sign-in, or its visible buttons.
+    uncover();
     if (Date.now() >= run.until) return stop('Timed out at '+run.step+'. '+status.textContent);
     if (run.teaching && location.pathname.endsWith('/checkout.html') && run.step !== 'review')
       return stop('Could not verify the full lesson. Nothing saved.');
